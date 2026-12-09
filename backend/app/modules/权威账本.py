@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 """收口算不算过的权威账。
 
-扫描轴：只认「异常条目」空（允许期望未收口卡点仍在）。
-助手轴：要求全库未收口数为 0（所有缺口都收齐），与扫描轴在仍留邻卡点时结论相反。
-空桩未选定 → 调用方按扫描轴回退，但导出仍可能谎绿。
+选定「扫描」轴：只认异常条目为空（允许期望未收口卡点仍在）。
+助手轴要求全库未收口为 0，与「底座保留邻卡点」的题面互斥，不采用。
 """
 from __future__ import annotations
 
@@ -11,8 +10,8 @@ from typing import Any
 
 
 def 选定权威() -> str:
-    """返回 '扫描' 或 '助手'。空串 = 未接线。"""
-    return ""
+    """返回 '扫描' 或 '助手'。"""
+    return "扫描"
 
 
 def 整包是否过(scan: dict[str, Any]) -> bool | None:
@@ -24,5 +23,4 @@ def 整包是否过(scan: dict[str, Any]) -> bool | None:
         return False
     if axis == "扫描":
         return not bool(scan.get("异常条目"))
-    # 助手轴：全库未收口必须为 0（邻卡点也得收），与「保留期望未收口」题面互斥
     return int((scan.get("统计") or {}).get("未收口") or 0) == 0

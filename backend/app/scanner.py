@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,14 +44,59 @@ class ProofWorkspace:
         self.stats = ScanStats()
         self._lake = shutil.which("lake")
         self._lean = shutil.which("lean")
+        self._lock = threading.RLock()
         self._sealed_snapshot: set[str] | None = None
         self._touch_pack: str | None = None
+
+    # ---- 班况记账（并发安全） -------------------------------------------
+    def _stats_inc_check(self, ms: float) -> int:
+        with self._lock:
+            self.stats.check_count += 1
+            self.stats.last_check_ms = ms
+            return self.stats.check_count
+
+    def _stats_inc_drill(self) -> int:
+        with self._lock:
+            self.stats.drill_count += 1
+            return self.stats.drill_count
+
+    def _stats_inc_fault(self) -> int:
+        with self._lock:
+            self.stats.process_faults += 1
+            return self.stats.process_faults
+
+    def _snapshot_copy(self) -> set[str] | None:
+        with self._lock:
+            return None if self._sealed_snapshot is None else set(self._sealed_snapshot)
+
+    def _append_history(self, row: dict[str, Any]) -> None:
+        with self._lock:
+            self.stats.history.append(row)
+            if len(self.stats.history) > 500:
+                del self.stats.history[: len(self.stats.history) - 500]
 
     def remember_sealed(self, scan: dict[str, Any] | None = None) -> set[str]:
         scan = scan or self.full_scan()
         sealed = {r["标题"] for r in (scan.get("条目") or []) if r.get("状态") == "已收口"}
-        self._sealed_snapshot = sealed
+        with self._lock:
+            self._sealed_snapshot = sealed
         return sealed
+
+    def advance_sealed(self, scan: dict[str, Any]) -> bool:
+        """仅由非窗内旁路扫描推进已收口快照；窗内扫描不得串改邻包集合。"""
+        if self._is_side_window_scan(scan):
+            return False
+        if scan.get("邻包违规") or scan.get("异常条目"):
+            return False
+        sealed = {r["标题"] for r in (scan.get("条目") or []) if r.get("状态") == "已收口"}
+        with self._lock:
+            self._sealed_snapshot = sealed
+        return True
+
+    @staticmethod
+    def _is_side_window_scan(scan: dict[str, Any]) -> bool:
+        ticket = scan.get("并发窗") or {}
+        return bool(ticket.get("扫描时演练中")) and not bool(ticket.get("演练线程"))
 
     def set_touch_pack(self, pack: str | None) -> None:
         self._touch_pack = pack
@@ -99,6 +145,7 @@ class ProofWorkspace:
 
     def full_scan(self) -> dict[str, Any]:
         t0 = time.perf_counter()
+        ticket = concurrent_win.当前票据()
         entry_rows = []
         gap_n = 0
         sealed_n = 0
@@ -107,15 +154,19 @@ class ProofWorkspace:
         file_hits: list[dict[str, Any]] = []
 
         try:
-            concurrent_win.扫描前哨()
+            ticket = concurrent_win.扫描前哨()
         except Exception as ex:  # noqa: BLE001
-            self.stats.process_faults += 1
+            self._stats_inc_fault()
             ms = (time.perf_counter() - t0) * 1000
-            self.stats.check_count += 1
-            self.stats.last_check_ms = ms
-            self.stats.history.append(
+            self._stats_inc_check(ms)
+            stamp = concurrent_win.时间戳()
+            concurrent_win.记录扫描(
+                ticket, 动作="整包扫描", 结果=f"并发窗拒扫: {ex}", 耗时毫秒=ms,
+                成功=False, 异常=str(ex),
+            )
+            self._append_history(
                 {
-                    "时间": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "时间": stamp,
                     "动作": "整包扫描",
                     "耗时毫秒": round(ms, 2),
                     "结果": f"并发窗拒扫: {ex}",
@@ -131,6 +182,12 @@ class ProofWorkspace:
                 "底座对齐": False,
                 "演练世代": concurrent_win.演练世代(),
                 "邻包违规": [],
+                "并发窗": {
+                    "扫描时演练中": ticket.get("演练中"),
+                    "演练线程": ticket.get("演练线程"),
+                    "世代": ticket.get("世代"),
+                    "开始时间戳": ticket.get("开始时间戳"),
+                },
             }
 
         texts: dict[str, str] = {}
@@ -203,8 +260,7 @@ class ProofWorkspace:
             )
 
         ms = (time.perf_counter() - t0) * 1000
-        self.stats.check_count += 1
-        self.stats.last_check_ms = ms
+        self._stats_inc_check(ms)
         expected_gaps = {e["锚"] for e in ENTRIES if not e["期望收口"]}
         unexpected = []
         for e in ENTRIES:
@@ -216,20 +272,29 @@ class ProofWorkspace:
                 unexpected.append(e["标题"] + "（卡点被提前收口）")
 
         neighbor_hits = pack_iso.校验邻包保全(
-            self._sealed_snapshot, {"条目": entry_rows}, self._touch_pack
+            self._snapshot_copy(), {"条目": entry_rows}, self._touch_pack
         )
         if neighbor_hits:
             unexpected.extend(neighbor_hits)
 
-        ok = smuggle_n == 0 and not unexpected and self.stats.process_faults == 0
-        self.stats.last_ok = ok
-        row = {
-            "时间": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "动作": "整包扫描",
-            "耗时毫秒": round(ms, 2),
-            "结果": "门闩可过" if ok else "未过",
-        }
-        self.stats.history.append(row)
+        with self._lock:
+            faults_now = self.stats.process_faults
+        ok = smuggle_n == 0 and not unexpected and faults_now == 0
+        with self._lock:
+            self.stats.last_ok = ok
+        stamp = concurrent_win.时间戳()
+        concurrent_win.记录扫描(
+            ticket, 动作="整包扫描", 结果="门闩可过" if ok else "未过",
+            耗时毫秒=ms, 成功=ok,
+        )
+        self._append_history(
+            {
+                "时间": stamp,
+                "动作": "整包扫描",
+                "耗时毫秒": round(ms, 2),
+                "结果": "门闩可过" if ok else "未过",
+            }
+        )
 
         return {
             "条目": entry_rows,
@@ -252,6 +317,13 @@ class ProofWorkspace:
             "底座对齐": ok,
             "演练世代": concurrent_win.演练世代(),
             "邻包违规": neighbor_hits,
+            "时间戳": stamp,
+            "并发窗": {
+                "扫描时演练中": bool(ticket.get("演练中")),
+                "演练线程": bool(ticket.get("演练线程")),
+                "世代": ticket.get("世代"),
+                "开始时间戳": ticket.get("开始时间戳"),
+            },
         }
 
     def run_drill(self, code: str) -> dict[str, Any]:
@@ -259,12 +331,13 @@ class ProofWorkspace:
         if not meta:
             raise ValueError(f"未知演练 {code}")
         t0 = time.perf_counter()
-        fault = 0
+        with self._lock:
+            faults_before = self.stats.process_faults
         scan = self.full_scan()
         anchor = meta["锚"]
         if anchor == "*":
             smuggle = scan["统计"]["偷渡句"]
-            ok = smuggle == 0 and fault == 0
+            ok = smuggle == 0
             detail = "偷渡句清零" if ok else f"仍有偷渡 {smuggle}"
             checks = {"偷渡句": smuggle, "收口成功": ok}
         else:
@@ -283,11 +356,15 @@ class ProofWorkspace:
                 ok = bool(is_gap) and scan["统计"]["偷渡句"] == 0
                 detail = "卡点缺口可见" if ok else "缺口不可见或存在偷渡"
                 checks = {"缺口可见": bool(is_gap), "偷渡句": scan["统计"]["偷渡句"], "收口成功": ok}
+        with self._lock:
+            fault = max(0, self.stats.process_faults - faults_before)
+        ok = ok and fault == 0
         ms = (time.perf_counter() - t0) * 1000
-        self.stats.drill_count += 1
-        self.stats.history.append(
+        self._stats_inc_drill()
+        stamp = concurrent_win.时间戳()
+        self._append_history(
             {
-                "时间": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "时间": stamp,
                 "动作": f"演练 {code}",
                 "耗时毫秒": round(ms, 2),
                 "结果": "成功" if ok else "未过",
@@ -301,20 +378,27 @@ class ProofWorkspace:
             "核对通过": ok,
             "核对": checks,
             "说明": detail,
+            "时间戳": stamp,
         }
 
     def run_all_drills(self) -> dict[str, Any]:
         results = []
         t0 = time.perf_counter()
-        faults_before = self.stats.process_faults
+        with self._lock:
+            faults_before = self.stats.process_faults
+            drills_before = self.stats.drill_count
         with concurrent_win.演练互斥() as gen:
             for d in DRILLS:
                 results.append(self.run_drill(d["编号"]))
+        # 窗止在退出上下文时落定；必须出窗后再取报告，才能把后置扫描归入窗外
+        window = concurrent_win.窗报告(gen)
         ms = (time.perf_counter() - t0) * 1000
-        # 演练回执本身写 0；窗内异线程拒扫会抬 process_faults，必须计入整批
-        faults = sum(int(r["进程异常"]) for r in results) + max(
-            0, self.stats.process_faults - faults_before
-        )
+        # 演练回执本身写 0；窗内扫描若真失败会抬 process_faults，必须计入整批
+        with self._lock:
+            faults_delta = max(0, self.stats.process_faults - faults_before)
+            drills_delta = self.stats.drill_count - drills_before
+        # faults_delta 已涵盖窗内所有线程（含各演练自身的扫描）；避免与逐条回执重复计数
+        faults = faults_delta
         fails = sum(1 for r in results if not r["核对通过"])
         return {
             "明细": results,
@@ -323,6 +407,9 @@ class ProofWorkspace:
             "未过条数": fails,
             "整批通过": faults == 0 and fails == 0,
             "演练世代": gen,
+            "本次演练次数增量": drills_delta,
+            "并发窗": window,
+            "时间戳": concurrent_win.时间戳(),
         }
 
     def catalog_view(self) -> dict[str, Any]:
